@@ -1,9 +1,11 @@
 ﻿using System.Collections.Generic;
+using System.Reflection;
 using System.Reflection.Emit;
 using BepInEx.Configuration;
 using HarmonyLib;
 using UnityEngine.UI;
 using UXAssist.Common;
+using UXAssist.Common.ModCompat;
 using UXAssist.Common.Utils;
 using GameLogicProc = UXAssist.Common.GameLogic;
 
@@ -273,6 +275,19 @@ public class DysonSpherePatch : PatchImpl<DysonSpherePatch>
             InitNodeForAbsorb();
             GameLogicProc.OnGameBegin += OnGameBegin;
             GameLogicProc.OnGameEnd += OnGameEnd;
+            // Weaver updates ejectors on non-local planets with its own copy of EjectorComponent.InternalUpdate
+            if (ModCompatHelper.TryGetPluginType("Weaver", "Weaver.Optimizations.Ejectors.OptimizedEjector", out var type) &&
+                ModCompatHelper.TryGetMethod(type, nameof(EjectorComponent.InternalUpdate), out var method))
+            {
+                try
+                {
+                    _patch.Patch(method, transpiler: new HarmonyMethod(typeof(StopEjectOnNodeComplete), nameof(EjectorComponent_InternalUpdate_Transpiler)));
+                }
+                catch (System.Exception e)
+                {
+                    UXAssist.Logger.LogWarning($"Failed to patch Weaver ejectors: {e}");
+                }
+            }
         }
 
         protected override void OnDisable()
@@ -396,13 +411,13 @@ public class DysonSpherePatch : PatchImpl<DysonSpherePatch>
         // Fallback: None — patch will fail loudly if the target method body changes.
         [HarmonyTranspiler]
         [HarmonyPatch(typeof(EjectorComponent), nameof(EjectorComponent.InternalUpdate))]
-        private static IEnumerable<CodeInstruction> EjectorComponent_InternalUpdate_Transpiler(IEnumerable<CodeInstruction> instructions, ILGenerator generator)
+        private static IEnumerable<CodeInstruction> EjectorComponent_InternalUpdate_Transpiler(IEnumerable<CodeInstruction> instructions, ILGenerator generator, MethodBase original)
         {
             var matcher = new CodeMatcher(instructions, generator);
             matcher.MatchForward(false,
                 // if (this.runtimeOrbitId == 0
                 new CodeMatch(OpCodes.Ldarg_0),
-                new CodeMatch(OpCodes.Ldfld, AccessTools.Field(typeof(EjectorComponent), nameof(EjectorComponent.runtimeOrbitId))),
+                new CodeMatch(OpCodes.Ldfld, AccessTools.Field(original.DeclaringType, nameof(EjectorComponent.runtimeOrbitId))),
                 new CodeMatch(OpCodes.Brtrue)
             ).Advance(2).InsertAndAdvance(
                 // || !StopEjectOnNodeComplete.AnyNodeForAbsorb(this.starData.index))
@@ -419,7 +434,7 @@ public class DysonSpherePatch : PatchImpl<DysonSpherePatch>
             Label? jmpTarget = null;
             matcher.MatchForward(false,
                 new CodeMatch(OpCodes.Ldarg_0),
-                new CodeMatch(OpCodes.Ldfld, AccessTools.Field(typeof(EjectorComponent), nameof(EjectorComponent.autoOrbit))),
+                new CodeMatch(OpCodes.Ldfld, AccessTools.Field(original.DeclaringType, nameof(EjectorComponent.autoOrbit))),
                 new CodeMatch(ci => ci.Branches(out jmpTarget))
             );
             if (jmpTarget == null) return matcher.InstructionEnumeration();
@@ -427,7 +442,7 @@ public class DysonSpherePatch : PatchImpl<DysonSpherePatch>
             matcher.Labels = [];
             matcher.Insert(
                 new CodeInstruction(OpCodes.Ldarg_0).WithLabels(labels),
-                new CodeInstruction(OpCodes.Ldfld, AccessTools.Field(typeof(EjectorComponent), nameof(EjectorComponent.runtimeOrbitId))),
+                new CodeInstruction(OpCodes.Ldfld, AccessTools.Field(original.DeclaringType, nameof(EjectorComponent.runtimeOrbitId))),
                 new CodeInstruction(OpCodes.Brtrue, jmpTarget.Value)
             );
             return matcher.InstructionEnumeration();
